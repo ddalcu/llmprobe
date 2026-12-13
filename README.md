@@ -15,6 +15,15 @@ npx llmprobe localhost:1234/v1       # LM Studio
 npx llmprobe https://openrouter.ai/api/v1 -k $OPENROUTER_API_KEY
 ```
 
+**Authentication.** Local engines need no key. For a hosted endpoint, pass
+`-k`/`--api-key`, set `$LLMPROBE_API_KEY`, or rely on the provider's own
+variable — `$OPENROUTER_API_KEY` for openrouter.ai, `$OPENAI_API_KEY` for
+api.openai.com, `$ANTHROPIC_API_KEY` for api.anthropic.com, and so on. If the
+server answers `401`/`403`, llmprobe detects it before discovery, reads
+`WWW-Authenticate`, and stops with the fix rather than charting a run of auth
+failures. A supplied key that is rejected says so and names where the key came
+from. The key is never written into the report or the library.
+
 ```
 SURFACE COVERAGE
   CORE      9/9      100%  ██████████

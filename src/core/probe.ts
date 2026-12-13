@@ -19,6 +19,8 @@ import type { CreditDef, SurfaceDef } from "./registry";
 export interface EndpointProbe {
   present: boolean;
   status: number | "network-error";
+  /** `WWW-Authenticate` header on a 401/403 — what the server demands. */
+  challenge?: string;
   reason?: string;
   /** The base that actually worked — `/v1` or bare, whichever answered. */
   effectiveBaseUrl?: string;
@@ -237,9 +239,15 @@ export async function probeEndpoint(
         }
       }
 
+      const challenge =
+        response.status === 401 || response.status === 403
+          ? response.headers.get("www-authenticate")
+          : null;
+
       return {
         present: true,
         status: response.status,
+        ...(challenge ? { challenge } : {}),
         effectiveBaseUrl: variant.baseUrl,
         effectivePath: variant.path,
         triedUrls: [...triedUrls],

@@ -55,6 +55,12 @@ export interface MockDefects {
   neverCallsTools?: boolean;
   /** Accept a malformed body with 200 instead of rejecting it. */
   acceptsMalformedBodies?: boolean;
+  /**
+   * Demand credentials on every endpoint: requests without this exact token
+   * (Bearer or `x-api-key`) get 401 with a Bearer challenge. Exercises auth
+   * detection — a server behind a key must not chart a run of auth failures.
+   */
+  requireApiKey?: string;
   /** Accept `n: 2`, return 200, send one choice. The silent no-op, again. */
   silentlyIgnoreN?: boolean;
   /** Emit two tool calls despite `parallel_tool_calls: false`. */
@@ -659,6 +665,21 @@ export async function startMockEngine(
     const path = url.pathname.replace(/^\/v1/, "");
     requests.push(`${request.method} ${path}`);
 
+    if (defects.requireApiKey !== undefined) {
+      const bearer = request.headers.authorization?.replace(/^Bearer\s+/i, "");
+      const xApiKey = request.headers["x-api-key"];
+      const presented =
+        bearer ?? (typeof xApiKey === "string" ? xApiKey : undefined);
+      if (presented !== defects.requireApiKey) {
+        res.writeHead(401, {
+          "content-type": "application/json",
+          "www-authenticate": 'Bearer realm="mock"',
+        });
+        res.end(JSON.stringify({ error: { message: "invalid api key" } }));
+        return;
+      }
+    }
+
     // A crashed process answers nothing, not even a 500 — it drops the socket.
     if (defects.dieAfterChatRequests !== undefined) {
       if (chatBodies.length >= defects.dieAfterChatRequests) {
@@ -673,7 +694,6 @@ export async function startMockEngine(
         data: [{ id: MODEL, object: "model", created: 1, owned_by: "mock" }],
       });
     }
-
     if (path === "/chat/completions" && surfaces.includes("chat")) {
       // "close" fires on normal completion and on a destroyed socket alike,
       // so the in-flight count stays balanced on every exit path.

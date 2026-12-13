@@ -33,6 +33,14 @@ import type {
   RunReport,
 } from "../src/core/outcome";
 import {
+  authChallenge,
+  detectAuthRequirement,
+  parseAuthChallenge,
+  providerEnvVars,
+  resolveApiKey,
+  type ResolvedKey,
+} from "../src/core/auth";
+import {
   detectCatchAll,
   normalizeRoot,
   probeCredits,
@@ -444,7 +452,13 @@ Every run is recorded in ~/.llmprobe — the model library, with a ranking table
 and a report card per run. See --library, --open and --no-save.
 
 Options:
-  -k, --api-key <key>   API key (optional for local engines)
+  -k, --api-key <key>   API key (optional for local engines). Falls back to
+                        $LLMPROBE_API_KEY, then the provider's own variable
+                        for hosted targets (e.g. $OPENROUTER_API_KEY for
+                        openrouter.ai, $OPENAI_API_KEY for api.openai.com).
+                        A server that answers 401/403 is detected up front and
+                        the run stops with the fix instead of charting auth
+                        failures
   -m, --model <name>    Model to test (default: interactive picker from
                         /v1/models on a TTY; first model if non-interactive.
                         Required when /v1/models is empty or unreachable).
@@ -578,6 +592,55 @@ function openInBrowser(filePath: string): void {
     child.unref();
   } catch {
     // Non-fatal: CI / headless environments may lack a browser opener.
+  }
+}
+
+/**
+ * Print why a server refused us and how to supply the key. Detection is only
+ * useful if the fix is in the same breath as the failure.
+ */
+function reportAuthFailure(
+  c: ReturnType<typeof paletteFor>,
+  root: string,
+  where: string,
+  challenge: { status: number; header?: string },
+  resolved: ResolvedKey,
+): void {
+  const parsed = parseAuthChallenge(challenge.header);
+  const detail = [
+    `HTTP ${challenge.status}`,
+    ...(parsed.scheme ? [`WWW-Authenticate: ${parsed.scheme}`] : []),
+    ...(parsed.realm ? [`realm "${parsed.realm}"`] : []),
+  ].join(" · ");
+  const target = `${root}${where}`;
+
+  if (resolved.key) {
+    const origin =
+      resolved.source === "flag" ? "--api-key" : `$${resolved.source}`;
+    console.error(
+      `${c.red("Error:")} the API key was rejected — ${target} answered ${detail}.`,
+    );
+    console.error(
+      c.gray(`  Key came from ${origin}. Check it, or override with -k.`),
+    );
+    return;
+  }
+
+  console.error(
+    `${c.red("Error:")} ${root} requires authentication — ${target} answered ${detail}.`,
+  );
+  console.error(
+    c.gray(
+      "  Pass a key: llmprobe <target> -k <key>, or set LLMPROBE_API_KEY.",
+    ),
+  );
+  const candidates = providerEnvVars(root);
+  if (candidates.length > 0) {
+    console.error(
+      c.gray(
+        `  ${candidates.map((name) => `$${name}`).join(", ")} is read from the environment too.`,
+      ),
+    );
   }
 }
 
@@ -1728,7 +1791,30 @@ async function main(): Promise<void> {
   };
 
   const root = normalizeRoot(args.target);
-  const apiKey = args.apiKey ?? process.env.LLMPROBE_API_KEY ?? "";
+  const resolvedKey = resolveApiKey({
+    flag: args.apiKey,
+    env: process.env,
+    target: root,
+  });
+  const apiKey = resolvedKey.key;
+
+  // ── Auth detection ──────────────────────────────────────────────────────
+  // A server behind a key answers every request with 401/403. Ask the model
+  // list before discovery, so the fix (pass a key) is printed up front instead
+  // of charting a run made entirely of auth failures.
+  const preAuth = await detectAuthRequirement(root, apiKey, 8000);
+  if (preAuth) {
+    reportAuthFailure(c, root, "/v1/models", preAuth, resolvedKey);
+    process.exit(2);
+  }
+  if (
+    resolvedKey.envVar &&
+    resolvedKey.source !== "LLMPROBE_API_KEY" &&
+    !quiet
+  ) {
+    log(c.gray(`  using $${resolvedKey.envVar} from the environment`));
+  }
+
   if (args.languageOnly) {
     if (!args.model || !args.save)
       throw new Error("--language-only requires --model and --save");
@@ -1795,6 +1881,11 @@ async function main(): Promise<void> {
   }
 
   const present = new Set<string>();
+  const authSurfaces: Array<{
+    status: number;
+    header?: string;
+    where: string;
+  }> = [];
   let effectiveBase: string | null = null;
   let reachable = false;
 
@@ -1807,6 +1898,16 @@ async function main(): Promise<void> {
       timeoutMs: 8000,
       catchAll,
     });
+
+    const challenge =
+      typeof probe.status === "number"
+        ? authChallenge(probe.status, probe.challenge)
+        : null;
+    if (challenge)
+      authSurfaces.push({
+        ...challenge,
+        where: `${surface.method} ${surface.path}`,
+      });
 
     if (probe.status !== "network-error") reachable = true;
 
@@ -1826,6 +1927,14 @@ async function main(): Promise<void> {
     console.error(
       `\n${c.red("Error:")} cannot reach ${root}. Is the engine running?`,
     );
+    process.exit(2);
+  }
+
+  // Every surface that answered demanded credentials (401/403). The model list
+  // was public, so detection missed it earlier — same abort, same fix.
+  if (authSurfaces.length > 0 && authSurfaces.length === present.size) {
+    const first = authSurfaces[0]!;
+    reportAuthFailure(c, root, first.where, first, resolvedKey);
     process.exit(2);
   }
 
