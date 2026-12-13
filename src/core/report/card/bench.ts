@@ -291,9 +291,12 @@ function signalRows(bench: BenchReport): string {
     );
   }
 
-  for (const rung of bench.batchingSweep ?? []) {
+  for (const [name, rung] of [
+    ...(bench.batchingSweep ?? []).map((r) => ["Concurrency", r] as const),
+    ...(bench.scenarioBursts ?? []).map((r) => [r.scenario, r] as const),
+  ]) {
     rows.push(
-      `<tr><td>Concurrency x${rung.streams}</td><td>${statusPill(rung.note !== null ? "fail" : rung.verdict === "batched" ? "pass" : rung.verdict === "unknown" ? "not-probed" : "partial")} ${esc(rung.verdict)}</td><td>${esc(describeConcurrent(rung))}</td></tr>`,
+      `<tr><td>${esc(name)} x${rung.streams}</td><td>${statusPill(rung.note !== null ? "fail" : rung.verdict === "batched" ? "pass" : rung.verdict === "unknown" ? "not-probed" : "partial")} ${esc(rung.verdict)}</td><td>${esc(describeConcurrent(rung))}</td></tr>`,
     );
   }
 

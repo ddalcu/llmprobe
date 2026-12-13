@@ -313,15 +313,21 @@ export function unseenPrefillRatio(
 export type BatchingVerdict = "batched" | "partial" | "serialized" | "unknown";
 
 export const BATCHING_EFFICIENT = 0.7;
-export const BATCHING_PARTIAL = 0.35;
+/**
+ * Aggregate under this multiple of one stream is a queue. Set against one
+ * stream rather than N: the 4-wide headline keeps its old 0.35-efficiency cut,
+ * and a 64-wide burst at 9× one stream is no longer called serialized.
+ */
+export const BATCHING_QUEUED_SPEEDUP = 1.4;
 
 /**
  * Does the engine run concurrent requests together, or queue them?
  *
  * Efficiency is aggregate throughput under N streams over what N streams would
  * produce if each ran at the single-stream rate. Continuous batching (vLLM,
- * mlx-serve) holds near 1 until it saturates; one slot behind a queue pins it
- * at 1/N, because the four streams simply take four times as long. The
+ * mlx-serve) holds near 1 until it saturates; one slot behind a queue pins
+ * aggregate at the single-stream rate, because the N streams simply take N
+ * times as long. Between the two is partial: batched, but saturating. The
  * operational difference is enormous and nothing else in the suite sees it.
  */
 export function classifyBatching(
@@ -342,7 +348,7 @@ export function classifyBatching(
   const verdict: BatchingVerdict =
     efficiency >= BATCHING_EFFICIENT
       ? "batched"
-      : efficiency >= BATCHING_PARTIAL
+      : aggregateTokPerSec >= singleTokPerSec * BATCHING_QUEUED_SPEEDUP
         ? "partial"
         : "serialized";
   return { efficiency: Math.round(efficiency * 100) / 100, verdict };

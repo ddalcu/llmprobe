@@ -522,6 +522,7 @@ describe("runBenchmark against the mock", () => {
     expect(dead.speculative).toBeNull();
     expect(dead.runs).toBe(0);
     expect(dead.note).toMatch(/context window exceeded/);
+    expect(report!.scenarioBursts).toBeUndefined();
   });
 
   test("--concurrency bursts every rung and names where the KV pool runs out", async () => {
@@ -562,6 +563,31 @@ describe("runBenchmark against the mock", () => {
     expect(big!.concurrent!.note).toMatch(/of 2 streams failed.*KV cache/);
     expect(bigger!.runs).toBe(1);
     expect(bigger!.concurrent).toBeNull();
+
+    // Every serial scenario also runs once at the burst width. Prefill rates
+    // prompt tokens and claims no efficiency; decode is rated against one stream.
+    const bursts = report!.scenarioBursts!;
+    expect(bursts.map((b) => b.scenario)).toEqual([
+      "decode",
+      "prefill",
+      "unseen prefill",
+      "spec:predictable",
+      "spec:novel",
+    ]);
+    for (const b of bursts) {
+      expect(b).toMatchObject({ streams: 2, note: null });
+      expect(b.aggregateTokPerSec).toBeGreaterThan(0);
+    }
+    const [decode, prefill] = bursts;
+    expect(decode!.efficiency).toBeGreaterThan(0);
+    expect(prefill).toMatchObject({
+      efficiency: null,
+      decodeSumTokPerSec: null,
+    });
+    expect(prefill!.perStream).toHaveLength(2);
+    expect(prefill!.aggregateTokPerSec).toBeGreaterThan(
+      decode!.aggregateTokPerSec!,
+    );
   });
 
   test("sizes each rung against what the engine actually counted, not a byte guess", async () => {

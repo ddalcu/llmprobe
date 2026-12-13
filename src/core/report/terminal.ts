@@ -538,6 +538,10 @@ function renderBench(bench: BenchReport, c: Palette): string[] {
   for (const rung of bench.batchingSweep ?? []) {
     lines.push(`  ${c.gray(`  ${describeConcurrent(rung)}`)}`);
   }
+  for (const b of bench.scenarioBursts ?? []) {
+    const line = `  ${b.scenario.padEnd(18)}${describeConcurrent(b)}`;
+    lines.push(`  ${b.note ? c.yellow(line) : c.gray(line)}`);
+  }
 
   const spec = bench.speculative;
   if (spec) {

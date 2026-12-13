@@ -360,6 +360,17 @@ describe("classifyBatching", () => {
     expect(classifyBatching(45.9, 100, 4).verdict).toBe("partial");
   });
 
+  test("a wide burst is judged against one stream, not against N", () => {
+    // mlx-serve at 64 streams: 9.4× one stream is batching that saturated,
+    // even at 0.15 efficiency; a queue would stay near 197.
+    const wide = classifyBatching(197.4, 1861.8, 64);
+    expect(wide.efficiency).toBeCloseTo(0.15, 2);
+    expect(wide.verdict).toBe("partial");
+    expect(classifyBatching(197.4, 210, 64).verdict).toBe("serialized");
+    // Two streams through one slot: aggregate equals one stream's, a queue.
+    expect(classifyBatching(45.9, 46.2, 2).verdict).toBe("serialized");
+  });
+
   test("no baseline means no verdict", () => {
     expect(classifyBatching(null, 168, 4).verdict).toBe("unknown");
     expect(classifyBatching(45.9, null, 4).verdict).toBe("unknown");

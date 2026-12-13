@@ -504,8 +504,9 @@ Options:
                         back to their default and the report says so
       --concurrency <n> Questions / eval samples in flight at once (default: 1).
                         Speeds up --eval on engines that serve in parallel.
-                        In the benchmark, each context rung also runs as a burst
-                        of n streams; the rest of the timing stays serial
+                        In the benchmark, each timed scenario (decode, prefill,
+                        speculative) and context rung also runs once as a burst
+                        of n streams, after its serial runs
       --sampling <p>    Sampling preset for benchmark and eval requests, to check the
                         engine off the greedy path. Not comparable to greedy
                         runs; the report says so. One of:

@@ -473,6 +473,18 @@ export interface ConcurrentRung extends BatchingResult {
   note: string | null;
 }
 
+/**
+ * A serial scenario run again as one --concurrency burst. Decode scenarios
+ * read like a context burst. Prefill scenarios count prompt tokens instead:
+ * aggregateTokPerSec is every stream's prompt over the slowest first token,
+ * the per-stream figures are each stream's own prefill rate, and efficiency
+ * stays null — prefill is compute-bound, so N streams never promise N× one.
+ */
+export interface ScenarioBurst extends ConcurrentRung {
+  /** "decode", "prefill", "unseen prefill", "spec:predictable" or "spec:novel". */
+  scenario: string;
+}
+
 /** One rung of the context-length ladder — how the engine does at this size. */
 export interface ContextPoint {
   /** The size we aimed for (0.5k … 64k; the top rungs run only at --full). */
@@ -559,6 +571,8 @@ export interface BenchReport {
   batching: BatchingResult | null;
   /** Bursts of 2/4/6/8 streams, narrowest first; stops at the first failed burst. */
   batchingSweep?: ConcurrentRung[];
+  /** Each serial scenario again as one --concurrency burst; absent when it was not above 1. */
+  scenarioBursts?: ScenarioBurst[];
   /** Whether the box held its speed for the whole run — qualifies everything above. */
   loadDrift: LoadDriftResult | null;
   machine: MachineInfo;

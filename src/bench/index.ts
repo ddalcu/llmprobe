@@ -9,13 +9,13 @@ import {
 import type { Turn } from "../core/adapter";
 import type { RunContext } from "../core/context";
 import type {
-  BatchingResult,
   BenchReport,
   ConcurrentRung,
   ContextPoint,
   ContextSpeculative,
   LoadDriftResult,
   PrefixCacheResult,
+  ScenarioBurst,
   SpeculativeResult,
 } from "../core/outcome";
 import { buildLongPrefix, runConcurrent } from "../core/assert";
@@ -494,7 +494,13 @@ export function reasoningNoteFor(config: RunConfig): string | null {
   return null;
 }
 
-/** Warmup (discarded) + K measured runs of the same request. */
+/** A serial scenario's runs, plus the same request as a --concurrency burst. */
+interface Scenario {
+  samples: RunSample[];
+  burst: ScenarioBurst | null;
+}
+
+/** Warmup (discarded) + K measured runs of the same request, then the burst. */
 async function measure(
   ctx: RunContext,
   surface: string,
@@ -505,7 +511,7 @@ async function measure(
   label = "",
   extra?: Record<string, unknown>,
   system?: string,
-): Promise<RunSample[]> {
+): Promise<Scenario> {
   // Reported after each run rather than before it, because the number is the
   // point: a bare "decode 2/3" says only that something is happening.
   const report = (run: RunSample, tag: string, warmup: boolean): void =>
@@ -535,7 +541,17 @@ async function measure(
     samples.push(sample);
     report(sample, `${i + 1}/${k}`, false);
   }
-  return samples;
+  const burst = await scenarioBurst(
+    ctx,
+    surface,
+    label,
+    samples,
+    () => (system === undefined ? cacheBust(text) : text),
+    maxTokens,
+    { system, extra, prefill: metric === "prefillTokPerSec" },
+    onSample,
+  );
+  return { samples, burst };
 }
 
 const pick = (samples: RunSample[], field: keyof RunSample): BenchStat | null =>
@@ -740,14 +756,13 @@ async function contextScaling(
           .map((s) => tokensPerSecond(s.outputTokens, s.wallMs))
           .filter((v): v is number => v !== null),
       );
-      const { result, runs } = await burst(
+      point.concurrent = await burst(
         ctx,
         surface,
         prompts,
         CONTEXT_GEN_TOKENS,
         single > 0 ? single : null,
       );
-      point.concurrent = concurrentRung(result, runs);
       burstAlive = point.concurrent.note === null;
     } else if (streams > 1) {
       point.concurrent = null;
@@ -863,20 +878,18 @@ async function unseenPrefill(
   ctx: RunContext,
   surface: string,
   onSample?: (sample: BenchSample) => void,
-): Promise<RunSample[]> {
+): Promise<Scenario> {
+  const prompt = (): string =>
+    cacheBust(
+      buildUnseenText(
+        `${CACHE_BUST_TAG}-${cacheBustSeq}`,
+        PREFILL_PROMPT_BYTES,
+      ),
+    ) + OK_INSTRUCTION;
   const k = ctx.config.benchRuns ?? K;
   const samples: RunSample[] = [];
   for (let i = 0; i < k; i += 1) {
-    const text = buildUnseenText(
-      `${CACHE_BUST_TAG}-${cacheBustSeq}`,
-      PREFILL_PROMPT_BYTES,
-    );
-    const sample = await timedRun(
-      ctx,
-      surface,
-      cacheBust(text) + OK_INSTRUCTION,
-      PREFILL_TOKENS,
-    );
+    const sample = await timedRun(ctx, surface, prompt(), PREFILL_TOKENS);
     samples.push(sample);
     onSample?.({
       label: `unseen prefill ${i + 1}/${k}`,
@@ -886,19 +899,38 @@ async function unseenPrefill(
       error: sample.error,
     });
   }
-  return samples;
+  const burst = await scenarioBurst(
+    ctx,
+    surface,
+    "unseen prefill",
+    samples,
+    prompt,
+    PREFILL_TOKENS,
+    { prefill: true },
+    onSample,
+  );
+  return { samples, burst };
 }
 
 const round1 = (v: number | null): number | null =>
   v !== null ? Math.round(v * 10) / 10 : null;
+
+interface BurstOptions {
+  system?: string;
+  extra?: Record<string, unknown>;
+  /** Rate the burst on prompt tokens instead of output tokens. */
+  prefill?: boolean;
+}
 
 /**
  * Every prompt in flight at once, measured against one stream's rate.
  *
  * Aggregate throughput is the burst's output tokens over the burst's wall
  * clock — not a sum of per-request rates, which would report a queue as
- * perfectly parallel. Callers keep the prompts distinct so the engine is
- * batching rather than serving them from one cache entry.
+ * perfectly parallel. A prefill burst is done once its last stream has a
+ * first token, so it divides prompt tokens by that instead. Callers keep the
+ * prompts distinct so the engine is batching rather than serving them from
+ * one cache entry.
  */
 async function burst(
   ctx: RunContext,
@@ -906,8 +938,8 @@ async function burst(
   prompts: string[],
   maxTokens: number,
   singleTokPerSec: number | null,
-  system?: string,
-): Promise<{ result: BatchingResult; runs: RunSample[] }> {
+  { system, extra, prefill = false }: BurstOptions = {},
+): Promise<ConcurrentRung> {
   const streams = prompts.length;
   const startedMs = Date.now();
   const runs = await runConcurrent(streams, streams, (i) =>
@@ -916,64 +948,97 @@ async function burst(
       surface,
       prompts[i]!,
       maxTokens,
-      undefined,
+      extra,
       system !== undefined ? cacheBust(system) : undefined,
     ),
   );
   const wallMs = Date.now() - startedMs;
 
-  const complete = runs.every((s) => s.error === undefined);
-  const tokens = runs.reduce((sum, s) => sum + (s.outputTokens ?? 0), 0);
-  const aggregateTokPerSec = complete ? tokensPerSecond(tokens, wallMs) : null;
+  const failed = runs.filter((s) => s.error !== undefined);
   const ttfts = runs
     .map((s) => s.ttftMs)
     .filter((v): v is number => v !== null);
-  const { efficiency, verdict } = classifyBatching(
-    singleTokPerSec,
-    aggregateTokPerSec,
-    streams,
-  );
-
-  return {
-    runs,
-    result: {
-      streams,
-      singleTokPerSec: round1(singleTokPerSec),
-      aggregateTokPerSec: round1(aggregateTokPerSec),
-      efficiency,
-      worstTtftMs: ttfts.length > 0 ? Math.max(...ttfts) : null,
-      verdict,
-    },
-  };
-}
-
-/** A burst's totals plus what each stream saw inside it and any failures. */
-function concurrentRung(
-  result: BatchingResult,
-  runs: RunSample[],
-): ConcurrentRung {
-  const failed = runs.filter((s) => s.error !== undefined);
-  const perStream = medianDecode(runs);
+  const worstTtftMs = ttfts.length > 0 ? Math.max(...ttfts) : null;
+  const total = (field: "inputTokens" | "outputTokens"): number =>
+    runs.reduce((sum, s) => sum + (s[field] ?? 0), 0);
+  const aggregateTokPerSec =
+    failed.length > 0
+      ? null
+      : prefill
+        ? worstTtftMs !== null
+          ? tokensPerSecond(total("inputTokens"), worstTtftMs)
+          : null
+        : tokensPerSecond(total("outputTokens"), wallMs);
   const rates = runs
-    .map((s) => s.decodeTokPerSec)
+    .map((s) => (prefill ? s.prefillTokPerSec : s.decodeTokPerSec))
     .filter((v): v is number => v !== null);
+  const perStream = median(rates);
+  const { efficiency, verdict } = prefill
+    ? { efficiency: null, verdict: "unknown" as const }
+    : classifyBatching(singleTokPerSec, aggregateTokPerSec, streams);
+
   return {
-    ...result,
+    streams,
+    singleTokPerSec: round1(singleTokPerSec),
+    aggregateTokPerSec: round1(aggregateTokPerSec),
+    efficiency,
+    worstTtftMs,
+    verdict,
     decodeSumTokPerSec:
-      failed.length === 0 && rates.length > 0
+      !prefill && failed.length === 0 && rates.length > 0
         ? round1(rates.reduce((a, b) => a + b, 0))
         : null,
     perStreamTokPerSec: perStream > 0 ? round1(perStream) : null,
-    perStream: runs
-      .map((s) => s.decodeTokPerSec)
-      .filter((v): v is number => v !== null)
-      .map((v) => Math.round(v * 10) / 10)
-      .sort((a, b) => a - b),
+    perStream: rates.map((v) => Math.round(v * 10) / 10).sort((a, b) => a - b),
     note:
       failed.length > 0
-        ? `${failed.length} of ${result.streams} streams failed: ${failed[0]!.error}`
+        ? `${failed.length} of ${streams} streams failed: ${failed[0]!.error}`
         : null,
   };
+}
+
+/**
+ * A serial scenario again as one --concurrency burst of `prompt()` requests,
+ * against the serial runs' own rate: end to end for decode, as the context
+ * bursts do, and plain prefill for prefill. Null without --concurrency.
+ */
+async function scenarioBurst(
+  ctx: RunContext,
+  surface: string,
+  scenario: string,
+  serial: RunSample[],
+  prompt: () => string,
+  maxTokens: number,
+  opts: BurstOptions,
+  onSample?: (sample: BenchSample) => void,
+): Promise<ScenarioBurst | null> {
+  const streams = ctx.config.benchStreams ?? 1;
+  if (streams < 2) return null;
+  const single = median(
+    serial
+      .map((s) =>
+        opts.prefill
+          ? s.prefillTokPerSec
+          : tokensPerSecond(s.outputTokens, s.wallMs),
+      )
+      .filter((v): v is number => v !== null),
+  );
+  const rung = await burst(
+    ctx,
+    surface,
+    Array.from({ length: streams }, prompt),
+    maxTokens,
+    single > 0 ? single : null,
+    opts,
+  );
+  onSample?.({
+    label: `${scenario} x${streams}`,
+    value: rung.aggregateTokPerSec,
+    unit: "tok/s total",
+    warmup: false,
+    ...(rung.note !== null ? { error: rung.note } : {}),
+  });
+  return { scenario, ...rung };
 }
 
 /**
@@ -1003,15 +1068,14 @@ async function batchingProbe(
   for (const width of BATCH_WIDTHS) {
     onProgress?.(`batching ${width} streams`);
     const prompts = Array.from({ length: width }, () => PREDICTABLE_PASSAGE);
-    const { result, runs } = await burst(
+    const rung = await burst(
       ctx,
       surface,
       prompts,
       BATCH_GEN_TOKENS,
       singleRate,
-      ECHO_SYSTEM,
+      { system: ECHO_SYSTEM },
     );
-    const rung = concurrentRung(result, runs);
     sweep.push(rung);
     onSample?.({
       label: `batching x${width}`,
@@ -1070,7 +1134,7 @@ export async function runBenchmark(
     : `engine ignored ignore_eos/min_tokens — decode length follows the model's own stop, so decode figures cover model-dependent amounts of work`;
 
   // Decode + TTFT from a free-form generation.
-  const decodeSamples = await measure(
+  const decode = await measure(
     ctx,
     surface,
     DECODE_PROMPT,
@@ -1083,6 +1147,7 @@ export async function runBenchmark(
   // Where the drift check starts counting from: everything after this point is
   // sustained load on the same box.
   const decodeMeasuredMs = Date.now();
+  const decodeSamples = decode.samples;
   const decodeStat = pick(decodeSamples, "decodeTokPerSec");
 
   // Prefill from a deliberately long prompt with almost no generation.
@@ -1091,7 +1156,7 @@ export async function runBenchmark(
       "The archive records the following entry.",
       PREFILL_PROMPT_BYTES,
     ) + OK_INSTRUCTION;
-  const prefillSamples = await measure(
+  const prefill = await measure(
     ctx,
     surface,
     prefillPrompt,
@@ -1100,14 +1165,16 @@ export async function runBenchmark(
     onSample,
     "prefill",
   );
-  const unseenSamples = await unseenPrefill(ctx, surface, onSample);
+  const prefillSamples = prefill.samples;
+  const unseen = await unseenPrefill(ctx, surface, onSample);
+  const unseenSamples = unseen.samples;
 
   // Speculative / MTP probe: predictable echo versus novel generation. Framed
   // as normalisation rather than "repeat this word for word": the latter reads
   // as a verbatim-reproduction request and got refused on about half the
   // cache-bust tags on Qwen3.8. A run that still does not echo is timing novel
   // text and is dropped, with the count on the report.
-  const echoRuns = await measure(
+  const echo = await measure(
     ctx,
     surface,
     PREDICTABLE_PASSAGE,
@@ -1118,11 +1185,11 @@ export async function runBenchmark(
     undefined,
     ECHO_SYSTEM,
   );
-  const predictable = echoRuns.filter(
+  const predictable = echo.samples.filter(
     (s) => s.error !== undefined || echoedPassage(s.text),
   );
-  const offScript = echoRuns.length - predictable.length;
-  const novel = await measure(
+  const offScript = echo.samples.length - predictable.length;
+  const novelScenario = await measure(
     ctx,
     surface,
     "Invent an original, surprising paragraph of stream-of-consciousness prose. Avoid common phrases.",
@@ -1131,6 +1198,10 @@ export async function runBenchmark(
     onSample,
     "spec:novel",
   );
+  const novel = novelScenario.samples;
+  const scenarioBursts = [decode, prefill, unseen, echo, novelScenario]
+    .map((s) => s.burst)
+    .filter((b): b is ScenarioBurst => b !== null);
 
   const predTps = median(
     predictable
@@ -1268,6 +1339,7 @@ export async function runBenchmark(
     prefixCache,
     batching,
     batchingSweep,
+    ...(scenarioBursts.length > 0 ? { scenarioBursts } : {}),
     loadDrift,
     machine: machineInfo(),
     contextScaling: contextPoints.length > 0 ? contextPoints : null,
