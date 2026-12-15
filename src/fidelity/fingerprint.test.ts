@@ -3,6 +3,7 @@ import { expect, test } from "vitest";
 import type { Fingerprint, FingerprintToken } from "../core/outcome";
 import {
   compareFingerprints,
+  completionFingerprintTokens,
   fingerprintTokens,
   truncatedKld,
 } from "./fingerprint";
@@ -84,4 +85,89 @@ test("fingerprintTokens tolerates missing top_logprobs and junk entries", () => 
     { t: "y", lp: -1, top: [["y", -1]] },
   ]);
   expect(fingerprintTokens(undefined)).toEqual([]);
+});
+
+test("completionFingerprintTokens parses legacy /v1/completions logprobs and falls back to content", () => {
+  const tokens = completionFingerprintTokens({
+    tokens: [" San", " Lorenzo", " bad"],
+    token_logprobs: [-0.25123, -0.01, null],
+    top_logprobs: [
+      { " San": -0.25123, " Tres": -1.5 },
+      { " Lorenzo": -0.01 },
+      null,
+    ],
+  });
+  expect(tokens).toEqual([
+    {
+      t: " San",
+      lp: -0.2512,
+      top: [
+        [" San", -0.2512],
+        [" Tres", -1.5],
+      ],
+    },
+    { t: " Lorenzo", lp: -0.01, top: [[" Lorenzo", -0.01]] },
+  ]);
+
+  expect(
+    completionFingerprintTokens({
+      content: [{ token: "ok", logprob: -0.1, top_logprobs: [] }],
+    }),
+  ).toEqual([{ t: "ok", lp: -0.1, top: [] }]);
+  expect(completionFingerprintTokens(null)).toEqual([]);
+});
+
+test("compareFingerprints aggregates per-category KLD and skips surface mismatches", () => {
+  const flat = tok("a", [
+    ["a", Math.log(0.6)],
+    ["b", Math.log(0.4)],
+  ]);
+  const other = tok("b", [
+    ["b", Math.log(0.7)],
+    ["a", Math.log(0.3)],
+  ]);
+  const ref: Fingerprint = {
+    suite: "8cat",
+    topK: 5,
+    prompts: [
+      { id: "code-1", category: "code", surface: "chat", tokens: [A, A] },
+      { id: "math-1", category: "math", surface: "chat", tokens: [A, A, A] },
+      {
+        id: "wiki-1",
+        category: "wikitext",
+        surface: "completions",
+        tokens: [A, A],
+      },
+    ],
+  };
+  const cand: Fingerprint = {
+    suite: "8cat",
+    topK: 5,
+    prompts: [
+      { id: "code-1", category: "code", surface: "chat", tokens: [A, A] },
+      {
+        id: "math-1",
+        category: "math",
+        surface: "chat",
+        tokens: [flat, other, A],
+      },
+      { id: "wiki-1", category: "wikitext", surface: "chat", tokens: [A, A] },
+    ],
+  };
+
+  const delta = compareFingerprints(ref, cand)!;
+  expect(delta.skippedSurface).toEqual(["wiki-1"]);
+  expect(delta.prompts).toHaveLength(2);
+  expect(delta.categories).toHaveLength(2);
+
+  const code = delta.categories!.find((c) => c.category === "code")!;
+  expect(code.meanKld).toBeCloseTo(0, 9);
+  expect(code.top1Pct).toBe(100);
+  expect(code.identicalPaths).toBe(1);
+
+  const math = delta.categories!.find((c) => c.category === "math")!;
+  expect(math.compared).toBe(2);
+  expect(math.top1Pct).toBe(50);
+  expect(math.identicalPaths).toBe(0);
+  expect(math.meanKld).toBeGreaterThan(0.1);
 });

@@ -684,6 +684,7 @@ export function renderCardHtml(
         ${report.run?.label && !report.run.labelAuto ? `<span class="badge">${esc(report.run.label)}</span>` : ""}
         ${report.run?.mode === "bench-only" ? `<span class="badge">benchmark only</span>` : ""}
         ${report.run?.mode === "eval-only" ? `<span class="badge">eval only</span>` : ""}
+        ${report.run?.mode === "kld-only" ? `<span class="badge">kld only</span>` : ""}
         ${report.run?.depth && report.run.depth !== "default" ? `<span class="badge">--${esc(report.run.depth)}</span>` : ""}
         ${fmtDuration(report.durationMs) ? `<span>ran in ${fmtDuration(report.durationMs)}</span>` : ""}
       </div>

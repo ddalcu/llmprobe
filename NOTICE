@@ -53,5 +53,13 @@ Copyright (c) 2026 SeraphimSerapis, MIT: prompts, mocked tool results and
 grading criteria for TC-02 through TC-92, minus those llmprobe's own checks
 already cover.
 
+The 8-category KLD prompt suite under src/fidelity/kld-prompts.ts
+(--kld-suite 8cat / --kld-only) contains 14 original prompts plus two 256-word
+test-split excerpts ("Olmec colossal heads" and "Shackleton ( crater )") from:
+
+- WikiText-2 (https://huggingface.co/datasets/Salesforce/wikitext,
+  wikitext-2-raw-v1 test split rev 6231e49f19a707241d6b84d9cff60a3a86b85a85),
+  derived from English Wikipedia, CC BY-SA 3.0 / GFDL.
+
 All other source code — the probe, scoring, conformance tests, capability evals,
 benchmark, and CLI — is original to llmprobe.

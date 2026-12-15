@@ -8,7 +8,12 @@ import {
   type FirstDivergence,
 } from "../core/outcome";
 import { saysWord, stripThinking } from "../evals/grading";
-import { collectFingerprint } from "./fingerprint";
+import { collectFingerprint, FINGERPRINT_TOKENS } from "./fingerprint";
+import {
+  KLD_8CAT_PROMPTS,
+  KLD_8CAT_TOKENS,
+  type KldSuite,
+} from "./kld-prompts";
 
 /**
  * Fidelity — does this engine reproduce the model faithfully?
@@ -619,6 +624,12 @@ export function scoreFidelity(
 
 // ── the network probe ─────────────────────────────────────────────────────────
 
+export interface RunFidelityOptions {
+  kldSuite?: KldSuite;
+  kldTokens?: number;
+  concurrency?: number;
+}
+
 /**
  * Run the battery against a live engine and score it. Returns null when there
  * is no chat-shaped surface to probe. The chat surface is preferred (its
@@ -630,6 +641,7 @@ export async function runFidelity(
   ctx: RunContext,
   reasoningModel: boolean,
   onProgress?: (label: string) => void,
+  options?: RunFidelityOptions,
 ): Promise<FidelityScore | null> {
   const surface = ctx.present.has("chat") ? "chat" : ctx.evalSurface;
   if (!surface) return null;
@@ -697,12 +709,53 @@ export async function runFidelity(
     });
   }
 
+  const kldSuite: KldSuite = options?.kldSuite ?? "default";
   const fingerprint = askLogprobs
-    ? await collectFingerprint(ctx, surface, DETERMINISM_PROMPTS, onProgress)
+    ? kldSuite === "8cat"
+      ? await collectFingerprint(ctx, surface, KLD_8CAT_PROMPTS, {
+          suite: "8cat",
+          maxTokens: options?.kldTokens ?? KLD_8CAT_TOKENS,
+          concurrency: options?.concurrency,
+          onProgress,
+        })
+      : await collectFingerprint(ctx, surface, DETERMINISM_PROMPTS, {
+          ...(options?.kldTokens !== undefined
+            ? { maxTokens: options.kldTokens }
+            : { maxTokens: FINGERPRINT_TOKENS }),
+          concurrency: options?.concurrency,
+          onProgress,
+        })
     : null;
 
   return {
     ...scoreFidelity(items, determinism, { reasoningCaveat: reasoningModel }),
     fingerprint,
   };
+}
+
+/**
+ * Standalone KLD logprob fingerprint collection (`--kld-only`), without the
+ * cloze battery or determinism repeats. Returns null when the engine has no
+ * chat-shaped surface exposing logprobs.
+ */
+export async function runKldFingerprint(
+  ctx: RunContext,
+  options?: RunFidelityOptions & { onProgress?: (label: string) => void },
+) {
+  const surface = ctx.present.has("chat") ? "chat" : ctx.evalSurface;
+  if (!surface) return null;
+  if (ctx.adapters.get(surface)?.capabilities.logprobs !== true) return null;
+
+  const kldSuite: KldSuite = options?.kldSuite ?? "8cat";
+  const prompts = kldSuite === "8cat" ? KLD_8CAT_PROMPTS : DETERMINISM_PROMPTS;
+  const maxTokens =
+    options?.kldTokens ??
+    (kldSuite === "8cat" ? KLD_8CAT_TOKENS : FINGERPRINT_TOKENS);
+
+  return collectFingerprint(ctx, surface, prompts, {
+    suite: kldSuite,
+    maxTokens,
+    concurrency: options?.concurrency,
+    onProgress: options?.onProgress,
+  });
 }

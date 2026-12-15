@@ -664,9 +664,24 @@ export interface FingerprintToken {
   top: Array<[string, number]>;
 }
 
+export interface FingerprintPrompt {
+  id: string;
+  /** Optional domain category (present on categorized suites like 8cat). */
+  category?: string;
+  /** Prompt mode used during collection ("nothink" | "think" | "raw"). */
+  mode?: "nothink" | "think" | "raw";
+  /** Surface that produced these tokens ("completions" vs "chat"); only matching surfaces compare. */
+  surface?: string;
+  tokens: FingerprintToken[];
+}
+
 export interface Fingerprint {
+  /** Prompt suite that produced this fingerprint ("default" or "8cat"); absent on older reports. */
+  suite?: "default" | "8cat";
   topK: number;
-  prompts: Array<{ id: string; tokens: FingerprintToken[] }>;
+  /** Per-prompt token cap requested during collection; absent on older reports. */
+  maxTokens?: number;
+  prompts: FingerprintPrompt[];
 }
 
 export interface FidelityScore {
@@ -735,8 +750,10 @@ export interface RunReport {
   capability: CapabilityScore;
   /** Agentic card; present unless `--quick`, the engine lacks tools, or the budget ran out first. */
   agentic?: AgenticScore;
-  /** Engine-fidelity card; present unless the run was `--quick`. */
+  /** Engine-fidelity card; present unless the run was `--quick` or an `-only` mode. */
   fidelity?: FidelityScore;
+  /** Standalone KLD logprob fingerprint; present on `--kld-only` runs (fidelity holds it on full probes). */
+  fingerprint?: Fingerprint | null;
   bench?: BenchReport;
   /** Reasoning accuracy; present only when --eval ran. Informational, never scored. */
   reasoning?: ReasoningReport;

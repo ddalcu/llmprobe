@@ -396,7 +396,16 @@ llmprobe --compare baselines/good.json after.json        # logprob drift
 
 How to read it, on one engine with fixed settings: `KLD 0.0000` with identical paths means bit-for-bit safe. A tiny KLD (~1e-4) with identical paths means the numerics moved (a kernel reorder, accumulation order) and is now your call. A path split, or KLD near 1e-2 and up, means something broke. Thresholds are guidance, not calibrated gates, and the command never sets the exit code.
 
-Limits worth knowing. The comparison stops at the first differing token, because after that the two contexts differ and the distributions are no longer comparable; the split position is itself the result. The sample is small (about 120 tokens over three prompts), so subtle drift can hide. It only means something when model weights **and** engine settings match — KV dtype, MTP, PLD, batching and reasoning effort can all legitimately move it — so keep those fixed between the two runs. Across different engines, "both correct" still means small nonzero KLD (kernels differ), not zero. Reports saved before the fingerprint existed have none; re-run the baseline. Needs an engine that returns logprobs.
+Limits worth knowing. The comparison stops at the first differing token, because after that the two contexts differ and the distributions are no longer comparable; the split position is itself the result. The default sample is small (about 120 tokens over three prompts), so subtle drift can hide. For a broader KLD check without changing default runs, opt in to the 16-prompt, 8-category suite (`code`, `math`, `reasoning`, `design`, `wikitext`, `multilingual`, `story`, `stem` — 2 prompts each, covering `nothink`, `think`, and raw WikiText-2 continuations via `/v1/completions` with a chat fallback):
+
+```bash
+llmprobe localhost:8080 --kld-only --save ref.json        # 8cat KLD fingerprint only (16 × 128 tok)
+llmprobe localhost:8081 --kld-only --save cand.json
+llmprobe --compare ref.json cand.json                     # overall + per-category KLD breakdown
+llmprobe localhost:8080 --kld-suite 8cat --save full.json # full probe using the 8cat fingerprint
+```
+
+`--kld-tokens <n>` adjusts the per-prompt token cap (default 128 for `8cat`, 64 for `default`), and `--concurrency <n>` collects prompts in parallel. It only means something when model weights **and** engine settings match — KV dtype, MTP, PLD, batching and reasoning effort can all legitimately move it — so keep those fixed between the two runs. Across different engines, "both correct" still means small nonzero KLD (kernels differ), not zero. Reports saved before the fingerprint existed have none; re-run the baseline. Needs an engine that returns logprobs.
 
 Exit code is non-zero on any `MUST` failure, regression, or exhausted budget, so it works as a CI gate. **The model's score never affects the exit code** — llmprobe gates on the engine, not on how clever the model is.
 
