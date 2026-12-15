@@ -16,6 +16,7 @@ import type {
   CoverageScore,
   EvalCategory,
   FidelityScore,
+  Fingerprint,
   RunReport,
 } from "../outcome";
 import { type Palette, paletteFor } from "./colors";
@@ -281,6 +282,43 @@ function renderFidelity(fid: FidelityScore, c: Palette): string[] {
     );
   }
 
+  return lines;
+}
+
+function renderFingerprint(fp: Fingerprint, c: Palette): string[] {
+  const totalTokens = fp.prompts.reduce((sum, p) => sum + p.tokens.length, 0);
+  const suite = fp.suite ?? "default";
+  const lines = [
+    spread(
+      c.bold("KLD FINGERPRINT"),
+      c.gray(`${suite} · ${fp.prompts.length} prompts`),
+    ),
+    `  ${c.gray(
+      `${fmtCount(totalTokens)} tokens recorded · top-${fp.topK} logprobs` +
+        (fp.maxTokens ? ` · cap ${fp.maxTokens}/prompt` : ""),
+    )}`,
+  ];
+
+  const byCat = new Map<string, { prompts: number; tokens: number }>();
+  for (const p of fp.prompts) {
+    if (!p.category) continue;
+    const cur = byCat.get(p.category) ?? { prompts: 0, tokens: 0 };
+    cur.prompts += 1;
+    cur.tokens += p.tokens.length;
+    byCat.set(p.category, cur);
+  }
+  if (byCat.size > 0) {
+    const width = Math.max(...[...byCat.keys()].map((k) => k.length));
+    for (const [cat, stats] of byCat) {
+      lines.push(
+        `  ${cat.padEnd(width + 2)}${stats.prompts} prompt${stats.prompts === 1 ? "" : "s"}  ${c.gray(`${fmtCount(stats.tokens)} tokens`)}`,
+      );
+    }
+  }
+
+  lines.push(
+    `  ${c.gray("compare two saved runs with: llmprobe --compare ref.json cand.json")}`,
+  );
   return lines;
 }
 
@@ -633,6 +671,8 @@ export function renderReport(
 
   if (report.fidelity) {
     lines.push(...renderFidelity(report.fidelity, c), "");
+  } else if (report.fingerprint) {
+    lines.push(...renderFingerprint(report.fingerprint, c), "");
   }
 
   if (report.bench) {

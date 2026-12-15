@@ -18,7 +18,7 @@ export type ReportPhase =
 
 export interface ReportRunScope {
   depth: "quick" | "default" | "full";
-  mode: "probe" | "bench-only" | "eval-only";
+  mode: "probe" | "bench-only" | "eval-only" | "kld-only";
   /** Free-text note from --label, e.g. "qwen4 with kv8". */
   label?: string;
   /** `label` was derived from the engine's settings, not given with --label. */
@@ -110,6 +110,8 @@ export interface JsonReport {
   agentic?: RunReport["agentic"];
   /** Engine-fidelity card; present unless the run was --quick. */
   fidelity?: RunReport["fidelity"];
+  /** Standalone KLD logprob fingerprint; present on --kld-only runs. */
+  fingerprint?: RunReport["fingerprint"];
   /** Informational performance numbers; present only when the benchmark ran. */
   bench?: RunReport["bench"];
   /** Reasoning accuracy; present only when --eval ran. */
@@ -203,6 +205,9 @@ export function buildJsonReport(
     },
     agentic: report.agentic,
     fidelity: report.fidelity,
+    ...(report.fingerprint !== undefined
+      ? { fingerprint: report.fingerprint }
+      : {}),
     bench: report.bench,
     reasoning: report.reasoning,
     usage: report.usage,

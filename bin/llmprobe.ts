@@ -93,7 +93,9 @@ import {
 import { runAgentic } from "../src/agentic/index";
 import { SAMPLING_PRESETS, parseRungs, runBenchmark } from "../src/bench/index";
 import { describeConcurrent } from "../src/bench/stats";
-import { runFidelity } from "../src/fidelity/index";
+import { runFidelity, runKldFingerprint } from "../src/fidelity/index";
+import { KLD_8CAT_TOKENS, type KldSuite } from "../src/fidelity/kld-prompts";
+import { FINGERPRINT_TOKENS } from "../src/fidelity/fingerprint";
 import {
   DEFAULT_MAX_TOKENS,
   casesForSuite,
@@ -124,6 +126,12 @@ interface Args {
   evalSuite: ReasoningSuite;
   /** Run the reasoning eval and nothing else. */
   evalOnly: boolean;
+  /** Run only KLD logprob fingerprint collection (defaults to --kld-suite 8cat). */
+  kldOnly: boolean;
+  /** Prompt suite for logprob fingerprinting: default (3 determinism) or 8cat (16 prompts across 8 domains). */
+  kldSuite?: KldSuite;
+  /** Per-prompt token cap for KLD fingerprinting. */
+  kldTokens?: number;
   /** First N questions only. */
   evalQuestions?: number;
   /** Comma list of 1-based question numbers or ids. */
@@ -180,6 +188,7 @@ function parseArgs(argv: string[]): Args {
     benchOnly: false,
     eval: false,
     evalOnly: false,
+    kldOnly: false,
     evalSuite: "core",
     reasoning: "medium",
     timeoutSec: 60,
@@ -259,6 +268,26 @@ function parseArgs(argv: string[]): Args {
         args.eval = true;
         args.evalOnly = true;
         args.bench = false;
+        break;
+      case "--kld-only":
+        args.kldOnly = true;
+        args.bench = false;
+        break;
+      case "--kld-suite": {
+        const suite = value();
+        if (suite !== "default" && suite !== "8cat") {
+          console.error("--kld-suite must be default or 8cat");
+          process.exit(2);
+        }
+        args.kldSuite = suite;
+        break;
+      }
+      case "--kld-tokens":
+        args.kldTokens = Number(value());
+        if (!Number.isInteger(args.kldTokens) || args.kldTokens < 1) {
+          console.error("--kld-tokens needs a positive integer");
+          process.exit(1);
+        }
         break;
       case "--eval-suite": {
         const suite = value();
@@ -493,6 +522,15 @@ Options:
                         --eval-suite deck
       --eval-max-tokens <n> Generation cap per question (default: 16000, or the
                         question's own cap in the hard suite)
+      --kld-only        Collect only the logprob fingerprint for --compare KLD
+                        checks (skips conformance, evals, agentic, cloze battery
+                        and benchmark; defaults to --kld-suite 8cat)
+      --kld-suite <s>   Prompt suite for logprob fingerprinting: default (3 short
+                        determinism prompts, ~120 tokens) or 8cat (16 prompts
+                        across 8 categories: code, math, reasoning, design,
+                        wikitext, multilingual, story, stem)
+      --kld-tokens <n>  Per-prompt token cap for KLD fingerprinting (default: 64
+                        for default suite, 128 for 8cat)
       --reasoning <e>   Thinking effort sent with every request of the run, in
                         the surface's own vocabulary: off, low, medium
                         (default), high, or a vendor level such as xhigh,
@@ -563,6 +601,8 @@ Examples:
   llmprobe --library runs/lib                      # rebuild, no probing
   llmprobe --compare a.json b.json c.json --html compare.html
   llmprobe --compare before.json after.json        # KLD/top-1 drift check
+  llmprobe localhost:8080 --kld-only --save kld.json  # 16-prompt 8-category KLD fingerprint
+  llmprobe localhost:8080 --kld-suite 8cat --save run.json  # full probe with 8cat fingerprint
   llmprobe --upload-file runs/*.json               # archive older runs
   llmprobe localhost:8080 --bench-only --rungs 4k,32k,128k --runs 5
   llmprobe localhost:8080 --eval-only              # 92-question core eval
@@ -656,16 +696,20 @@ function logFingerprintDeltas(
   c: ReturnType<typeof paletteFor>,
 ): void {
   const ref = inputs[0]!;
-  const refPrint = ref.report.fidelity?.fingerprint;
+  const refPrint = ref.report.fingerprint ?? ref.report.fidelity?.fingerprint;
   if (!refPrint) {
     console.log(
       c.gray("no logprob fingerprint in the first report — skipping KLD/top-1"),
     );
     return;
   }
-  console.log(c.gray(`logprob agreement vs ${ref.label} (reference)`));
+  const suiteNote = refPrint.suite ? ` · ${refPrint.suite}` : "";
+  console.log(
+    c.gray(`logprob agreement vs ${ref.label} (reference)${suiteNote}`),
+  );
   for (const input of inputs.slice(1)) {
-    const candPrint = input.report.fidelity?.fingerprint;
+    const candPrint =
+      input.report.fingerprint ?? input.report.fidelity?.fingerprint;
     const delta = candPrint ? compareFingerprints(refPrint, candPrint) : null;
     if (!delta) {
       console.log(`  ${input.label}  ${c.gray("no comparable fingerprint")}`);
@@ -676,9 +720,30 @@ function logFingerprintDeltas(
       .map((p) => `${p.id}@${p.divergedAt}`);
     console.log(
       `  ${input.label}  top-1 ${delta.top1Pct.toFixed(1)}% · KLD mean ${delta.meanKld.toFixed(4)} max ${delta.maxKld.toFixed(3)} nats · ` +
-        `${delta.identicalPaths}/${delta.prompts.length} greedy paths identical` +
+        `${delta.identicalPaths}/${delta.prompts.length} greedy paths identical (${delta.compared} tok)` +
         (split.length > 0 ? ` · diverged ${split.join(", ")}` : ""),
     );
+    if (delta.categories && delta.categories.length > 0) {
+      const width = Math.max(
+        ...delta.categories.map((cat) => cat.category.length),
+      );
+      for (const cat of delta.categories) {
+        console.log(
+          c.gray(
+            `    ${cat.category.padEnd(width + 2)}top-1 ${cat.top1Pct.toFixed(1).padStart(5)}% · ` +
+              `KLD mean ${cat.meanKld.toFixed(4)} max ${cat.maxKld.toFixed(3)} · ` +
+              `${cat.identicalPaths}/${cat.prompts} identical (${cat.compared} tok)`,
+          ),
+        );
+      }
+    }
+    if (delta.skippedSurface && delta.skippedSurface.length > 0) {
+      console.log(
+        c.gray(
+          `    skipped (different surface): ${delta.skippedSurface.join(", ")}`,
+        ),
+      );
+    }
   }
 }
 
@@ -866,11 +931,35 @@ async function probeModel(
     ? await resolveReasoning(client, adapterById.get(evalSurface)!, baseConfig)
     : { reasoningEffortRejected: false };
 
+  const effectiveKldSuite: KldSuite =
+    args.kldSuite ?? (args.kldOnly ? "8cat" : "default");
+
+  // When running the 8cat KLD suite on a thinking model at a non-off effort,
+  // also check how to turn thinking off so `mode: "nothink"` prompts don't
+  // silently think on engines that require the vendor toggle.
+  let thinkingOff = setup.thinkingOff;
+  if (
+    effectiveKldSuite === "8cat" &&
+    thinks &&
+    evalSurface &&
+    !setup.reasoningEffortRejected &&
+    thinkingOff === undefined &&
+    args.reasoning !== "default"
+  ) {
+    const offProbe = await resolveReasoning(
+      client,
+      adapterById.get(evalSurface)!,
+      { ...baseConfig, reasoningEffort: "none" },
+    );
+    thinkingOff = offProbe.thinkingOff;
+  }
+
   const config: RunConfig = {
     ...baseConfig,
     reasoningHeadroom: thinks ? REASONING_HEADROOM : 0,
     reasoningEffort: undefined,
     ...setup,
+    ...(thinkingOff !== undefined ? { thinkingOff } : {}),
   };
 
   const ctx = createContext({
@@ -926,6 +1015,14 @@ async function probeModel(
       ["reasoning", args.reasoning === "none" ? "off" : args.reasoning],
       ["sampling", sampling],
       ["concurrency", String(args.concurrency ?? 1)],
+      ...(args.kldOnly || args.kldSuite || args.kldTokens !== undefined
+        ? [
+            [
+              "kld",
+              `${effectiveKldSuite} (${args.kldTokens ?? (effectiveKldSuite === "8cat" ? KLD_8CAT_TOKENS : FINGERPRINT_TOKENS)} tok/prompt)`,
+            ],
+          ]
+        : []),
       ...(args.bench
         ? [
             [
@@ -953,8 +1050,12 @@ async function probeModel(
   let budgetHit = false;
   /** Set when the target stopped answering — everything after it is partial. */
   let incomplete: string | null = null;
-  const onlyMode = args.benchOnly || args.evalOnly;
-  const onlyReason = args.evalOnly ? "eval-only run" : "benchmark-only run";
+  const onlyMode = args.benchOnly || args.evalOnly || args.kldOnly;
+  const onlyReason = args.evalOnly
+    ? "eval-only run"
+    : args.kldOnly
+      ? "kld-only run"
+      : "benchmark-only run";
 
   // --bench-only skips straight to the benchmark. Surface discovery above
   // already ran, because it costs nothing and the benchmark needs to know which
@@ -1146,7 +1247,12 @@ async function probeModel(
     };
 
     try {
-      fidelity = (await runFidelity(ctx, thinks, fidProgress)) ?? undefined;
+      fidelity =
+        (await runFidelity(ctx, thinks, fidProgress, {
+          kldSuite: effectiveKldSuite,
+          kldTokens: args.kldTokens,
+          concurrency: args.concurrency,
+        })) ?? undefined;
       endProgress();
     } catch (err) {
       endProgress();
@@ -1160,6 +1266,58 @@ async function probeModel(
       } else {
         log(
           `${c.yellow("⚠")} fidelity failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  // ── 4c-kld. Standalone KLD fingerprint (--kld-only) ────────────────────
+  let fingerprint: RunReport["fingerprint"];
+  if (args.kldOnly && !budgetHit && !incomplete && ctx.evalSurface) {
+    const cap =
+      args.kldTokens ??
+      (effectiveKldSuite === "8cat" ? KLD_8CAT_TOKENS : FINGERPRINT_TOKENS);
+    log();
+    log(
+      `${c.gray(`kld fingerprint (${effectiveKldSuite} suite, up to ${cap} tokens/prompt)...`)}`,
+    );
+
+    const tty = !quiet && process.stdout.isTTY === true;
+    let kldProgressShown = false;
+    const kldProgress = (label: string) => {
+      if (!tty) return;
+      kldProgressShown = true;
+      process.stdout.write(`\r  ${c.gray(label)}\x1b[K`);
+    };
+    const endKldProgress = () => {
+      if (tty && kldProgressShown) process.stdout.write("\n");
+    };
+
+    try {
+      fingerprint = await runKldFingerprint(ctx, {
+        kldSuite: effectiveKldSuite,
+        kldTokens: args.kldTokens,
+        concurrency: args.concurrency,
+        onProgress: kldProgress,
+      });
+      endKldProgress();
+      if (!fingerprint) {
+        log(
+          `${c.yellow("⚠")} kld fingerprint skipped — engine exposed no logprobs`,
+        );
+      }
+    } catch (err) {
+      endKldProgress();
+      if (err instanceof BudgetExceededError) {
+        budgetHit = true;
+        log(`${c.yellow("⚠")} ${err.message}`);
+      } else if (err instanceof TargetUnreachableError) {
+        incomplete = err.message;
+        fingerprint = undefined;
+        log(`${c.red("✗")} ${err.message}`);
+      } else {
+        log(
+          `${c.yellow("⚠")} kld fingerprint failed: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
@@ -1404,6 +1562,7 @@ async function probeModel(
     capability: scoreCapability(evalResults),
     agentic,
     fidelity,
+    ...(fingerprint !== undefined ? { fingerprint } : {}),
     bench,
     reasoning,
     usage: { ...client.usage },
@@ -1416,7 +1575,13 @@ async function probeModel(
   ): { status: ReportPhase; reason?: string } => ({ status, reason });
   const runScope: ReportRunScope = {
     depth: args.depth,
-    mode: args.evalOnly ? "eval-only" : args.benchOnly ? "bench-only" : "probe",
+    mode: args.evalOnly
+      ? "eval-only"
+      : args.kldOnly
+        ? "kld-only"
+        : args.benchOnly
+          ? "bench-only"
+          : "probe",
     ...(label ? { label } : {}),
     ...(label && !args.label ? { labelAuto: true } : {}),
     startedAt: new Date(startedAt).toISOString(),
@@ -1825,6 +1990,9 @@ async function main(): Promise<void> {
       args.html ||
       args.eval ||
       args.benchOnly ||
+      args.kldOnly ||
+      args.kldSuite ||
+      args.kldTokens ||
       args.budget ||
       args.evalCases ||
       args.evalQuestions
