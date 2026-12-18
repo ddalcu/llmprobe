@@ -776,4 +776,100 @@ describe("the prefix-cache chain and the unseen-text prefill", () => {
     expect(unseen).toHaveLength(3);
     expect(new Set(unseen).size).toBe(3);
   }, 60_000);
+
+  test("cache-bust tags are fixed-width random per request by default and reproducible with --seed", async () => {
+    engine = await startMockEngine();
+    const root = normalizeRoot(engine.url);
+
+    const runWith = async (benchSeed?: string, benchStreams?: number) => {
+      const start = engine!.chatBodies.length;
+      const config: RunConfig = {
+        baseUrl: `${root}/v1`,
+        apiKey: "",
+        model: "mock-model-12b",
+        timeoutMs: 15_000,
+        depth: "default",
+        reasoningHeadroom: 0,
+        benchSettleMs: 0,
+        benchRuns: 2,
+        benchRungs: [512],
+        ...(benchSeed !== undefined ? { benchSeed } : {}),
+        ...(benchStreams !== undefined ? { benchStreams } : {}),
+      };
+      const ctx = createContext({
+        config,
+        client: new EngineClient(config),
+        adapters: new Map<string, SurfaceAdapter>(
+          ADAPTERS.map((a) => [a.id, a]),
+        ),
+        present: new Set(["models", "chat"]),
+        evalSurface: primarySurface(new Set(["chat"])),
+      });
+      const report = await runBenchmark(ctx, false);
+      const prompts = engine!.chatBodies
+        .slice(start)
+        .map((body) =>
+          (body.messages as Array<{ content: string }>)
+            .map((m) => m.content)
+            .join("\n"),
+        );
+      return { report: report!, prompts };
+    };
+
+    const unseeded = await runWith();
+    expect(unseeded.report.runsNote).not.toMatch(/seed /);
+    const unseededTags = unseeded.prompts.map((p) => {
+      const m = p.match(/^\[probe ([0-9a-f]{10})\] /);
+      expect(m).not.toBeNull();
+      return m![1]!;
+    });
+    // Independent per-request random tags: not sharing a single timestamp prefix.
+    expect(
+      new Set(unseededTags.map((t) => t.slice(0, 6))).size,
+    ).toBeGreaterThan(unseededTags.length / 2);
+
+    // Same seed reproduces the exact same prompt multiset byte-for-byte across
+    // runs (sorted because concurrent batching bursts may arrive in any HTTP
+    // order), while keeping every non-cache-probe latency request unique.
+    const seededA = await runWith("ab-compare-1");
+    const seededB = await runWith("ab-compare-1");
+    const seededC = await runWith("ab-compare-2");
+    expect(seededA.report.runsNote).toMatch(/seed ab-compare-1/);
+    expect([...seededA.prompts].sort()).toEqual([...seededB.prompts].sort());
+    expect([...seededA.prompts].sort()).not.toEqual(
+      [...seededC.prompts].sort(),
+    );
+
+    // Within a seeded pass, every latency-reporting prompt outside the prefix
+    // cache probe still carries its own unique tag (ceiling shares its rung's).
+    const seededLatency = seededA.prompts.filter(
+      (p) => !p.includes(PREFIX_CACHE_SEED) && !p.includes(COUNT_INSTRUCTION),
+    );
+    const seededLatencyTags = seededLatency.map(
+      (p) => p.match(/^\[probe ([0-9a-f]{10})\] /)![1]!,
+    );
+    expect(new Set(seededLatencyTags).size).toBe(seededLatencyTags.length);
+
+    // Stage scoping: adding a --concurrency burst in earlier stages must not
+    // shift the serial prompts of downstream stages (context rungs, load drift).
+    const seededConcurrent = await runWith("ab-compare-1", 2);
+    const serialRungA = seededA.prompts.filter((p) =>
+      p.includes(COUNT_INSTRUCTION),
+    );
+    const serialRungConcurrent = seededConcurrent.prompts.filter((p) =>
+      p.includes(COUNT_INSTRUCTION),
+    );
+    expect(serialRungConcurrent).toEqual(serialRungA);
+    expect(seededConcurrent.prompts.slice(-2)).toEqual(
+      seededA.prompts.slice(-2),
+    );
+
+    const tagsA = new Set(
+      seededA.prompts.map((p) => p.match(/^\[probe ([0-9a-f]{10})\] /)![1]!),
+    );
+    const tagsC = new Set(
+      seededC.prompts.map((p) => p.match(/^\[probe ([0-9a-f]{10})\] /)![1]!),
+    );
+    for (const tag of tagsA) expect(tagsC.has(tag)).toBe(false);
+  }, 60_000);
 });

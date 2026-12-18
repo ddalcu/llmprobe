@@ -237,6 +237,7 @@ Ported from ds4-eval and MultiPL-E. GPQA is CC BY 4.0, SuperGPQA is ODC-BY, the 
 | `--full`    | Everything, incl. long-context, concurrency, prompt caching | Release gating                     |
 | `--rungs`   | Only these context-ladder sizes (e.g. `32k,64k`)            | Chasing one cliff                  |
 | `--runs`    | Measured runs per scenario after the warmup (default 3)     | Quicker or steadier benchmarks     |
+| `--seed`    | Deterministic per-request cache-bust tags for A/B runs      | Exact prompt parity across engines |
 | `--eval`    | Reasoning accuracy on 92 hard questions (informational)     | Did the quant make it dumber?      |
 
 Surface discovery is free: it probes with empty-body POSTs, which every engine rejects at validation long before inference. Mapping the whole surface costs zero tokens even against a paid endpoint. For the rest, `--budget <tokens>` sets a hard ceiling.

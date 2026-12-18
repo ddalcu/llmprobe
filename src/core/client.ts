@@ -46,6 +46,8 @@ export interface RunConfig {
   benchRungs?: number[];
   /** --runs: measured runs per scenario and per rung (after the warmup). */
   benchRuns?: number;
+  /** --seed: deterministic per-request cache-bust tags for A/B comparisons. */
+  benchSeed?: string;
   /** Idle time before the closing drift runs; tests set 0. Default 5s. */
   benchSettleMs?: number;
   /** --concurrency above 1: each context rung also runs as a burst this wide. */

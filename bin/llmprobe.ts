@@ -150,6 +150,8 @@ interface Args {
   rungs?: number[];
   /** --runs: measured runs per scenario and rung (after the warmup). */
   runs?: number;
+  /** --seed: deterministic per-request cache-bust tags for A/B comparisons. */
+  seed?: string;
   timeoutSec: number;
   budget?: number;
   baseline?: string;
@@ -363,6 +365,15 @@ function parseArgs(argv: string[]): Args {
         args.runs = n;
         break;
       }
+      case "--seed": {
+        const s = value().trim();
+        if (!s) {
+          console.error("--seed needs a non-empty value");
+          process.exit(1);
+        }
+        args.seed = s;
+        break;
+      }
       case "--timeout":
         args.timeoutSec = numberValue();
         break;
@@ -557,6 +568,8 @@ Options:
                         Replaces the default (512-16k) or --full (512-64k)
       --runs <n>        Measured runs per scenario and per rung, after the
                         warmup. Default: 3 (context rungs: 1, or 3 at --full)
+      --seed <tag>      Derive per-request cache-bust tags deterministically so
+                        two fresh engines see byte-identical prompts for A/B runs
       --json            Machine-readable output (also the baseline format)
       --markdown        README-ready report with badges
       --label <text>    Note recorded with the run and shown in the report and
@@ -912,6 +925,7 @@ async function probeModel(
       : {}),
     ...(args.rungs ? { benchRungs: args.rungs } : {}),
     ...(args.runs !== undefined ? { benchRuns: args.runs } : {}),
+    ...(args.seed !== undefined ? { benchSeed: args.seed } : {}),
     ...((args.concurrency ?? 1) > 1 ? { benchStreams: args.concurrency } : {}),
   };
 
@@ -1032,6 +1046,7 @@ async function probeModel(
                 : `${args.depth} ladder`,
             ],
             ["runs", `warmup + ${args.runs ?? 3} per scenario`],
+            ...(args.seed !== undefined ? [["seed", args.seed]] : []),
           ]
         : []),
     ];
