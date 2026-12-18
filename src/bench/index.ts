@@ -1,3 +1,5 @@
+import { createHash, randomBytes } from "node:crypto";
+
 import { tryParseJson } from "../core/assert";
 import { machineInfo } from "../core/machine";
 import {
@@ -295,18 +297,68 @@ export const COUNT_INSTRUCTION =
  */
 const RUNG_FIXED_CHARS = 120 + CODE_INSTRUCTION.length + 30;
 
-const buildArchive = (fillerBytes: number): string =>
-  cacheBust(buildCodeContextWithConstant(fillerBytes));
+interface CacheBuster {
+  /** Fresh 10-hex-char tag, unique within this run. */
+  token: () => string;
+  /** Prefix `text` with a unique fixed-width `[probe <10-hex>] ` lead-in. */
+  bust: (text: string) => string;
+  /**
+   * Sub-buster for one stage, scenario, or rung. Shares the run-wide
+   * uniqueness set while keeping its own deterministic sequence under
+   * `--seed`, so an early exit or `--concurrency` burst cannot shift tags in
+   * later stages.
+   */
+  scope: (name: string) => CacheBuster;
+}
 
 /**
  * Prefix caches match from token 0 and survive across llmprobe invocations, so
- * the lead-in sits at the very start of the prompt and is unique per process
- * (timestamp tag) and per request (sequence number).
+ * every cache-busted prompt opens with a unique lead-in.
+ *
+ * Each request draws an independent fixed-width hex tag instead of sharing a
+ * process-wide timestamp prefix: sharing one timestamp correlated all runs in a
+ * pass onto the same prompt-steered drafting trajectory, and variable-width
+ * base-36 counters shifted prompt token counts across runs.
+ *
+ * When `seed` is given (`--seed`), tags are derived deterministically from
+ * `(seed, scope, seq)` — still unique per request within a pass so prefix
+ * caches stay busted, while two engines run with the same seed receive
+ * byte-identical prompts per stage for exact greedy A/B comparisons even if
+ * one engine stops early in an earlier stage or runs at a different concurrency.
  */
-const CACHE_BUST_TAG = Date.now().toString(36);
-let cacheBustSeq = 0;
-const cacheBust = (text: string): string =>
-  `[probe ${CACHE_BUST_TAG}-${(cacheBustSeq++).toString(36)}] ${text}`;
+function createCacheBuster(seed?: string): CacheBuster {
+  const seen = new Set<string>();
+  const makeScope = (path: string): CacheBuster => {
+    let seq = 0;
+    const token = (): string => {
+      if (seed !== undefined) {
+        while (true) {
+          const tag = createHash("sha256")
+            .update(`${seed}\0${path}\0${seq++}`)
+            .digest("hex")
+            .slice(0, 10);
+          if (!seen.has(tag)) {
+            seen.add(tag);
+            return tag;
+          }
+        }
+      }
+      while (true) {
+        const tag = randomBytes(5).toString("hex");
+        if (!seen.has(tag)) {
+          seen.add(tag);
+          return tag;
+        }
+      }
+    };
+    return {
+      token,
+      bust: (text: string) => `[probe ${token()}] ${text}`,
+      scope: (name: string) => makeScope(path ? `${path}/${name}` : name),
+    };
+  };
+  return makeScope("");
+}
 
 interface RunSample {
   ttftMs: number | null;
@@ -504,6 +556,7 @@ interface Scenario {
 async function measure(
   ctx: RunContext,
   surface: string,
+  buster: CacheBuster,
   text: string,
   maxTokens: number,
   metric: "decodeTokPerSec" | "prefillTokPerSec",
@@ -529,8 +582,8 @@ async function measure(
   // when there is one — the cache matches from token 0.
   const run = (): Promise<RunSample> =>
     system === undefined
-      ? timedRun(ctx, surface, cacheBust(text), maxTokens, extra)
-      : timedRun(ctx, surface, text, maxTokens, extra, cacheBust(system));
+      ? timedRun(ctx, surface, buster.bust(text), maxTokens, extra)
+      : timedRun(ctx, surface, text, maxTokens, extra, buster.bust(system));
   const warm = await run();
   report(warm, "warmup", true);
 
@@ -541,12 +594,14 @@ async function measure(
     samples.push(sample);
     report(sample, `${i + 1}/${k}`, false);
   }
+  const burstBuster = buster.scope("burst");
   const burst = await scenarioBurst(
     ctx,
     surface,
+    burstBuster,
     label,
     samples,
-    () => (system === undefined ? cacheBust(text) : text),
+    () => (system === undefined ? burstBuster.bust(text) : text),
     maxTokens,
     { system, extra, prefill: metric === "prefillTokPerSec" },
     onSample,
@@ -648,9 +703,12 @@ function rungSpeculation(
 async function contextScaling(
   ctx: RunContext,
   surface: string,
+  buster: CacheBuster,
   onProgress?: (label: string) => void,
   onRung?: (point: ContextPoint) => void,
 ): Promise<ContextPoint[]> {
+  const buildArchive = (scope: CacheBuster, fillerBytes: number): string =>
+    scope.bust(buildCodeContextWithConstant(fillerBytes));
   const full = ctx.config.depth === "full";
   const ladder =
     ctx.config.benchRungs ?? (full ? CONTEXT_LADDER_FULL : CONTEXT_LADDER);
@@ -664,10 +722,11 @@ async function contextScaling(
   // token, so even the first rung is sized against this tokenizer instead of a
   // guess. Cheap: it is the smallest prefill in the whole benchmark.
   onProgress?.("context calibrating");
+  const calBuster = buster.scope("cal");
   const calibration = await timedRun(
     ctx,
     surface,
-    `${buildArchive(CALIBRATION_FILLER_BYTES)}\n\n${CODE_INSTRUCTION}`,
+    `${buildArchive(calBuster, CALIBRATION_FILLER_BYTES)}\n\n${CODE_INSTRUCTION}`,
     1,
   );
   if (typeof calibration.inputTokens === "number") {
@@ -678,6 +737,7 @@ async function contextScaling(
   }
 
   for (const target of ladder) {
+    const rungBuster = buster.scope(String(target));
     const novel: RunSample[] = [];
     const counting: RunSample[] = [];
     const fillerBytes = fillerBytesFor(target, fits, RUNG_FIXED_CHARS);
@@ -685,7 +745,7 @@ async function contextScaling(
     for (let i = 0; i < runsPerRung; i += 1) {
       const nth = runsPerRung > 1 ? ` ${i + 1}/${runsPerRung}` : "";
       const label = `context ~${fmtK(target)}`;
-      const archive = buildArchive(fillerBytes);
+      const archive = buildArchive(rungBuster, fillerBytes);
       const ask = (instruction: string): Promise<RunSample> =>
         timedRun(
           ctx,
@@ -747,9 +807,11 @@ async function contextScaling(
     // included, so a burst that serialises its prefills reads as one.
     if (burstAlive) {
       onProgress?.(`context ~${fmtK(target)} x${streams}`);
+      const rungBurstBuster = rungBuster.scope("burst");
       const prompts = Array.from(
         { length: streams },
-        () => `${buildArchive(fillerBytes)}\n\n${CODE_INSTRUCTION}`,
+        () =>
+          `${buildArchive(rungBurstBuster, fillerBytes)}\n\n${CODE_INSTRUCTION}`,
       );
       const single = median(
         ok
@@ -759,6 +821,7 @@ async function contextScaling(
       point.concurrent = await burst(
         ctx,
         surface,
+        rungBurstBuster,
         prompts,
         CONTEXT_GEN_TOKENS,
         single > 0 ? single : null,
@@ -794,10 +857,11 @@ async function contextScaling(
 async function prefixCacheProbe(
   ctx: RunContext,
   surface: string,
+  buster: CacheBuster,
   reasoningModel: boolean,
   onProgress?: (label: string) => void,
 ): Promise<PrefixCacheResult | null> {
-  const document = cacheBust(
+  const document = buster.bust(
     buildLongPrefix(PREFIX_CACHE_SEED, PREFIX_CACHE_PROMPT_BYTES),
   );
   const prompt = document + OK_INSTRUCTION;
@@ -877,19 +941,22 @@ async function prefixCacheProbe(
 async function unseenPrefill(
   ctx: RunContext,
   surface: string,
+  buster: CacheBuster,
   onSample?: (sample: BenchSample) => void,
 ): Promise<Scenario> {
-  const prompt = (): string =>
-    cacheBust(
-      buildUnseenText(
-        `${CACHE_BUST_TAG}-${cacheBustSeq}`,
-        PREFILL_PROMPT_BYTES,
-      ),
-    ) + OK_INSTRUCTION;
+  const promptFor = (scope: CacheBuster): string => {
+    const tag = scope.token();
+    return `[probe ${tag}] ${buildUnseenText(tag, PREFILL_PROMPT_BYTES)}${OK_INSTRUCTION}`;
+  };
   const k = ctx.config.benchRuns ?? K;
   const samples: RunSample[] = [];
   for (let i = 0; i < k; i += 1) {
-    const sample = await timedRun(ctx, surface, prompt(), PREFILL_TOKENS);
+    const sample = await timedRun(
+      ctx,
+      surface,
+      promptFor(buster),
+      PREFILL_TOKENS,
+    );
     samples.push(sample);
     onSample?.({
       label: `unseen prefill ${i + 1}/${k}`,
@@ -899,12 +966,14 @@ async function unseenPrefill(
       error: sample.error,
     });
   }
+  const burstBuster = buster.scope("burst");
   const burst = await scenarioBurst(
     ctx,
     surface,
+    burstBuster,
     "unseen prefill",
     samples,
-    prompt,
+    () => promptFor(burstBuster),
     PREFILL_TOKENS,
     { prefill: true },
     onSample,
@@ -935,22 +1004,20 @@ interface BurstOptions {
 async function burst(
   ctx: RunContext,
   surface: string,
+  buster: CacheBuster,
   prompts: string[],
   maxTokens: number,
   singleTokPerSec: number | null,
   { system, extra, prefill = false }: BurstOptions = {},
 ): Promise<ConcurrentRung> {
   const streams = prompts.length;
+  const systems =
+    system !== undefined
+      ? Array.from({ length: streams }, () => buster.bust(system))
+      : undefined;
   const startedMs = Date.now();
   const runs = await runConcurrent(streams, streams, (i) =>
-    timedRun(
-      ctx,
-      surface,
-      prompts[i]!,
-      maxTokens,
-      extra,
-      system !== undefined ? cacheBust(system) : undefined,
-    ),
+    timedRun(ctx, surface, prompts[i]!, maxTokens, extra, systems?.[i]),
   );
   const wallMs = Date.now() - startedMs;
 
@@ -1005,6 +1072,7 @@ async function burst(
 async function scenarioBurst(
   ctx: RunContext,
   surface: string,
+  buster: CacheBuster,
   scenario: string,
   serial: RunSample[],
   prompt: () => string,
@@ -1026,6 +1094,7 @@ async function scenarioBurst(
   const rung = await burst(
     ctx,
     surface,
+    buster,
     Array.from({ length: streams }, prompt),
     maxTokens,
     single > 0 ? single : null,
@@ -1049,6 +1118,7 @@ async function scenarioBurst(
 async function batchingProbe(
   ctx: RunContext,
   surface: string,
+  buster: CacheBuster,
   onProgress?: (label: string) => void,
   onSample?: (sample: BenchSample) => void,
 ): Promise<ConcurrentRung[]> {
@@ -1059,7 +1129,7 @@ async function batchingProbe(
     PREDICTABLE_PASSAGE,
     BATCH_GEN_TOKENS,
     undefined,
-    cacheBust(ECHO_SYSTEM),
+    buster.scope("1").bust(ECHO_SYSTEM),
   );
   if (single.error !== undefined) return [];
   const singleRate = tokensPerSecond(single.outputTokens, single.wallMs);
@@ -1071,6 +1141,7 @@ async function batchingProbe(
     const rung = await burst(
       ctx,
       surface,
+      buster.scope(`x${width}`),
       prompts,
       BATCH_GEN_TOKENS,
       singleRate,
@@ -1109,11 +1180,12 @@ export async function runBenchmark(
   const EXACT_LENGTH = { ignore_eos: true, min_tokens: DECODE_TOKENS };
   onProgress?.("decode length probe");
   const ctx = outerCtx;
+  const buster = createCacheBuster(ctx.config.benchSeed);
   const reasoningNote = reasoningNoteFor(ctx.config);
   const lengthProbe = await timedRun(
     ctx,
     surface,
-    cacheBust(DECODE_PROMPT),
+    buster.scope("decode-length").bust(DECODE_PROMPT),
     DECODE_TOKENS,
     EXACT_LENGTH,
   );
@@ -1137,6 +1209,7 @@ export async function runBenchmark(
   const decode = await measure(
     ctx,
     surface,
+    buster.scope("decode"),
     DECODE_PROMPT,
     DECODE_TOKENS,
     "decodeTokPerSec",
@@ -1159,6 +1232,7 @@ export async function runBenchmark(
   const prefill = await measure(
     ctx,
     surface,
+    buster.scope("prefill"),
     prefillPrompt,
     PREFILL_TOKENS,
     "prefillTokPerSec",
@@ -1166,7 +1240,12 @@ export async function runBenchmark(
     "prefill",
   );
   const prefillSamples = prefill.samples;
-  const unseen = await unseenPrefill(ctx, surface, onSample);
+  const unseen = await unseenPrefill(
+    ctx,
+    surface,
+    buster.scope("unseen-prefill"),
+    onSample,
+  );
   const unseenSamples = unseen.samples;
 
   // Speculative / MTP probe: predictable echo versus novel generation. Framed
@@ -1177,6 +1256,7 @@ export async function runBenchmark(
   const echo = await measure(
     ctx,
     surface,
+    buster.scope("spec:predictable"),
     PREDICTABLE_PASSAGE,
     DECODE_TOKENS,
     "decodeTokPerSec",
@@ -1192,6 +1272,7 @@ export async function runBenchmark(
   const novelScenario = await measure(
     ctx,
     surface,
+    buster.scope("spec:novel"),
     "Invent an original, surprising paragraph of stream-of-consciousness prose. Avoid common phrases.",
     DECODE_TOKENS,
     "decodeTokPerSec",
@@ -1246,14 +1327,27 @@ export async function runBenchmark(
   const prefixCache = await prefixCacheProbe(
     ctx,
     surface,
+    buster.scope("prefix-cache"),
     reasoningModel,
     onProgress,
   );
-  const batchingSweep = await batchingProbe(ctx, surface, onProgress, onSample);
+  const batchingSweep = await batchingProbe(
+    ctx,
+    surface,
+    buster.scope("batching"),
+    onProgress,
+    onSample,
+  );
   const batching =
     batchingSweep.find((r) => r.streams === BATCH_HEADLINE) ?? null;
 
-  const contextPoints = await contextScaling(ctx, surface, onProgress, onRung);
+  const contextPoints = await contextScaling(
+    ctx,
+    surface,
+    buster.scope("context"),
+    onProgress,
+    onRung,
+  );
 
   // Last thing the benchmark does: the opening decode scenario again, after
   // every other probe has loaded the box for minutes. Same runs as the opener
@@ -1263,6 +1357,7 @@ export async function runBenchmark(
   onProgress?.("sustained load");
   await new Promise((r) => setTimeout(r, ctx.config.benchSettleMs ?? 5000));
   const k = ctx.config.benchRuns ?? K;
+  const driftBuster = buster.scope("load-drift");
   const drifted: RunSample[] = [];
   for (let i = 0; i < k; i += 1) {
     // Same mode as the opening decode scenario, or the drift comparison would
@@ -1271,7 +1366,7 @@ export async function runBenchmark(
       await timedRun(
         ctx,
         surface,
-        cacheBust(DECODE_PROMPT),
+        driftBuster.bust(DECODE_PROMPT),
         DECODE_TOKENS,
         decodeExtra,
       ),
@@ -1305,10 +1400,16 @@ export async function runBenchmark(
       : null;
 
   const sampling = ctx.config.benchSampling;
-  const { benchRungs, benchRuns, reasoningEffort: effort } = ctx.config;
+  const {
+    benchRungs,
+    benchRuns,
+    benchSeed,
+    reasoningEffort: effort,
+  } = ctx.config;
   const custom = [
     benchRuns !== undefined ? `${benchRuns} runs per scenario` : null,
     benchRungs ? `rungs ${benchRungs.map(rungName).join(", ")}` : null,
+    benchSeed !== undefined ? `seed ${benchSeed}` : null,
     effort !== "medium"
       ? `reasoning ${effort === "none" ? "off" : (effort ?? "default")}`
       : null,
